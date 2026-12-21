@@ -10,6 +10,8 @@ The method has three main stages:
 2. **POS-guided selection and joint patching.** Group token-level results by part-of-speech (POS) category. For each metric, select high-scoring heads within each category, deduplicate repeated layer–head pairs while retaining the strongest individual score and its associated source activation, and jointly patch the resulting set.
 3. **Zero ablation.** Zero the selected heads throughout generation under CoT and No-CoT prompts. Compare the resulting accuracy with the unablated baseline and an equally sized random-head control.
 
+The main `normal` run scans generated CoT positions before the answer trigger; the final prompt token and the trigger itself are excluded. For each selected head, the joint patch uses its best-scoring source token within the selected POS category.
+
 A **Random Activation Patching** control replaces CoT-derived source activations with Gaussian random vectors while matching the number of jointly patched heads to the corresponding Sequential Activation Patching run.
 
 The two main metrics are **Jensen–Shannon divergence (JSD)** and **Margin Recovery Ratio (MRR)**. Lower JSD and higher MRR indicate stronger alignment with the clean CoT reference. In result filenames, the implementation uses `margin` for MRR.
@@ -295,3 +297,12 @@ The current `run_parallel.py` pipeline writes model/dataset/template-specific fi
 - Some base-model generations may fail to reach the final-answer anchor within the token budget. These are recorded as skipped; the runner can draw replacements from the candidate reserve pool.
 - `--repetition-penalty` and `--no-repeat-ngram-size` are available for tasks where base models repeat text instead of reaching the answer anchor. They are off by default.
 - The repository contains additional task and exploratory experiment code beyond the main paper workflow. The commands above describe the primary three-model, three-task evaluation.
+
+## Scope and limitations
+
+The experiments use small base models and a bounded set of reasoning tasks.
+Scores are measured at the first token of the final-answer span. POS categories
+are a reproducible grouping heuristic, not a direct annotation of a head's
+computational role. Conclusions should therefore be read as evidence that the
+selected components carry causally relevant CoT-conditioned information in this
+setting, not as a complete account of how a model reasons.

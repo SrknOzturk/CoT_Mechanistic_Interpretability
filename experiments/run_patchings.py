@@ -43,6 +43,7 @@ from src.tasks import TASKS, AnswerTriggerNotFound, get_task
 from src.templates import DEFAULT_TEMPLATE, TEMPLATES, get_template
 from src.patching import patch_attn_head_out_last_pos, patch_mlp_out_last_pos
 from src.patching_pipelines import patching_pipeline
+from src.cot_positions import POSITION_POLICY, cot_steps_before_answer
 
 
 # =============================================================================
@@ -1587,6 +1588,8 @@ def multi_head_patching_dual_metric(
 
     exports = {name: [] for name in METRICS}
     done = _load_checkpoint(checkpoint_path)
+    if any(record.get("position_policy") != POSITION_POLICY for record in done.values()):
+        raise ValueError("Checkpoint uses an older position policy; use a new checkpoint or --fresh.")
 
     for _, row in tqdm(df.iterrows(), total=len(df), desc="Sequential patching (margin+JSD)"):
         example_id = row[id_column]
@@ -1611,7 +1614,8 @@ def multi_head_patching_dual_metric(
             skip = {name: skipped_record(example_id, str(exc)) for name in METRICS}
             for name in METRICS:
                 exports[name].append(skip[name])
-            _append_checkpoint(checkpoint_path, {"example_id": example_id, **skip})
+            _append_checkpoint(checkpoint_path, {"example_id": example_id,
+                                                "position_policy": POSITION_POLICY, **skip})
             tqdm.write(f"-> {example_id} | SKIPPED: {exc}")
             continue
 
@@ -1636,6 +1640,9 @@ def multi_head_patching_dual_metric(
 
         clean_prefix_tokens = model.to_tokens(
             cot_prompt, prepend_bos=True).to(device)
+        pieces = [model.to_string(clean_prefix_tokens.new_tensor([[token]]))[0]
+                  for token in generation_trace]
+        valid_steps = set(cot_steps_before_answer(pieces, task.answer_trigger))
         patch_fn = patch_mlp_out_last_pos if component == "mlp" else patch_attn_head_out_last_pos
         banks = {name: {} for name in METRICS}
         pos_hms = {name: defaultdict(list) for name in METRICS}
@@ -1643,6 +1650,11 @@ def multi_head_patching_dual_metric(
         step = 0
 
         while step < generation_steps:
+            if step not in valid_steps:
+                next_token = clean_prefix_tokens.new_tensor([[generation_trace[step]]])
+                clean_prefix_tokens = torch.cat([clean_prefix_tokens, next_token], dim=1)
+                step += 1
+                continue
             # ONE sweep, scored under both metrics
             hms = patching_pipeline(
                 model,
@@ -1742,6 +1754,7 @@ def multi_head_patching_dual_metric(
 
             exports[name].append({
                 "example_id": example_id,
+                "position_policy": POSITION_POLICY,
                 "skipped": False,
                 "skip_reason": None,
                 "t_true_token_id": t_true,
@@ -1771,6 +1784,7 @@ def multi_head_patching_dual_metric(
 
         _append_checkpoint(checkpoint_path, {
             "example_id": example_id,
+            "position_policy": POSITION_POLICY,
             **{name: exports[name][-1] for name in METRICS},
         })
         tqdm.write(f"-> {example_id} | steps {step} | "

@@ -293,6 +293,7 @@ def _merge(ckpt_dir, base, out_dir, metrics=None, keep_ids=None):
     holds exactly the target count of successfully-patched examples.
     """
     pattern = os.path.join(ckpt_dir, f"{base}.attempt*.worker*.jsonl")
+
     by_id = _read_checkpoints(pattern)
     if keep_ids is not None:
         by_id = {k: v for k, v in by_id.items() if k in keep_ids}
@@ -650,6 +651,15 @@ def run_experiment(name, args, primary_ids, reserve_ids, id_column, data_path,
     ckpt_dir = os.path.join(args.out_dir, "checkpoints")
     os.makedirs(ckpt_dir, exist_ok=True)
     pattern = os.path.join(ckpt_dir, f"{base}.attempt*.worker*.jsonl")
+
+    if name == "normal" and not args.fresh:
+        existing = _read_checkpoints(pattern)
+        if any(record.get("position_policy") != rp.POSITION_POLICY
+               for record in existing.values()):
+            raise ValueError(
+                "Existing normal checkpoints use an older position policy. "
+                "Choose a new --out-dir or use --fresh to discard those checkpoints."
+            )
 
     if args.fresh:
         removed = 0
