@@ -6,7 +6,7 @@ import torch
 
 from src.templates import make_nocot_prompt_from_row
 
-MEAN_METHOD = "mean_nocot_tok1"
+MEAN_METHOD = "mean_nocot_tok1_layer_matched_control"
 
 
 @torch.inference_mode()

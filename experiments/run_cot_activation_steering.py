@@ -8,6 +8,7 @@ import argparse
 import hashlib
 import json
 import sys
+import time
 from pathlib import Path
 
 import pandas as pd
@@ -44,7 +45,7 @@ def load_records(path):
 
 def selected_sources(record):
     result = record["patching_results"]
-    tokens = result["token_level"]
+    tokens = result.get("token_level", [])
     by_step = {int(row["step"]): row for row in tokens}
     if len(by_step) != len(tokens):
         raise ValueError("Duplicate token steps")
@@ -87,13 +88,19 @@ def capture_nocot_first_token(model, prompt, heads):
 
 
 def run_steering(jsd_path, margin_path, model_name, dataset_name, template_name,
-                 device, output_dir, data_path=None, model=None, fresh=False):
+                 device, output_dir, data_path=None, model=None, fresh=False,
+                 trace_jsd_path=None, trace_margin_path=None):
     """Run the fixed-vector steering conditions for paired JSD/MRR selections."""
+    experiment_t0 = time.perf_counter()
     jsd_path, margin_path = Path(jsd_path), Path(margin_path)
     output_dir = Path(output_dir)
     sources = {"JSD": load_records(jsd_path), "MRR": load_records(margin_path)}
+    traces = {"JSD": load_records(trace_jsd_path or jsd_path),
+              "MRR": load_records(trace_margin_path or margin_path)}
     if not sources["JSD"] or sources["JSD"].keys() != sources["MRR"].keys():
         raise ValueError("JSD and MRR must have the same nonempty question IDs")
+    if traces["JSD"].keys() != traces["MRR"].keys() or sources["JSD"].keys() != traces["JSD"].keys():
+        raise ValueError("Selection and CoT trace files must have matching question IDs")
     task, template = get_task(dataset_name), get_template(template_name)
     frame = pd.read_json(data_path or (REPO / "data" / "processed" / task.dataset_file))
     frame[task.id_column] = frame[task.id_column].astype(str)
@@ -102,7 +109,8 @@ def run_steering(jsd_path, margin_path, model_name, dataset_name, template_name,
     if any(qid not in frame.index for qid in ids):
         raise ValueError("Some selected examples are absent from the dataset")
     identity = hashlib.sha256()
-    for path in (jsd_path, margin_path):
+    for path in (jsd_path, margin_path, Path(trace_jsd_path or jsd_path),
+                 Path(trace_margin_path or margin_path)):
         identity.update(path.read_bytes())
     identity.update(json.dumps([model_name, dataset_name, template_name, ALPHA, MAX_NEW_TOKENS],
                                ensure_ascii=False).encode())
@@ -141,7 +149,7 @@ def run_steering(jsd_path, margin_path, model_name, dataset_name, template_name,
         else:
             prefix = model.to_tokens(cot_prompt, prepend_bos=True)
             trace = [int(prefix[0, -1])] + list(generated_ids)
-            for metric, rec in records.items():
+            for metric, rec in traces.items():
                 for token in rec["patching_results"]["token_level"]:
                     step = int(token["step"])
                     if step >= len(trace) or int(token["token_id"]) != trace[step]:
@@ -170,7 +178,8 @@ def run_steering(jsd_path, margin_path, model_name, dataset_name, template_name,
         done[qid] = entry
         status = f"SKIPPED: {entry['skip_reason']}" if entry["skipped"] else "completed"
         print(f"{n}/{len(ids)}: {qid} — {status}", flush=True)
-    results = [done[qid] for qid in ids]
+    elapsed = round(time.perf_counter() - experiment_t0, 3)
+    results = [{**done[qid], "experiment_elapsed_seconds": elapsed} for qid in ids]
     output_path = output_dir / f"{stem}.json"
     output_path.write_text(json.dumps(results, ensure_ascii=False, indent=2, default=str,
                                      allow_nan=False), encoding="utf-8")

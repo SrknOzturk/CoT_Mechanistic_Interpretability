@@ -11,11 +11,10 @@ same interface, whatever the task:
     PromptWithCot__<tpl>    clean side of the patching pair
     PromptWithoutCot__<tpl> corrupted side (before the answer trigger is appended)
 
-SVAMP preserves the original design: the CoT demonstration is one fixed
-exemplar, while the No-CoT demonstration is drawn per row and matched on the
-operation type.  ProntoQA uses one fixed exemplar on both sides so that the
-clean/corrupted pair differs in reasoning content rather than demonstration
-identity.
+SVAMP uses one fixed Roger exemplar on both sides. The No-CoT version retains
+the same question and gives only its answer, so the pair differs in reasoning
+content rather than demonstration identity. ProntoQA also uses fixed exemplars
+on both sides.
 """
 
 import json
@@ -149,16 +148,11 @@ def curate_svamp_and_save_json(raw_json_path: str, output_path: str,
         + df["Question"].fillna("").astype(str).str.strip()
     ).map(_collapse).apply(_ensure_qmark)
 
-    # No-CoT demonstration: the next row of the same operation type, wrapping around
-    demo_body = df.groupby("Type")["Body"].shift(-1).fillna(df.groupby("Type")["Body"].transform("first"))
-    demo_q = df.groupby("Type")["Question"].shift(-1).fillna(df.groupby("Type")["Question"].transform("first"))
-    demo_a = df.groupby("Type")["Answer"].shift(-1).fillna(df.groupby("Type")["Answer"].transform("first"))
-
-    demo_bq = (demo_body.fillna("").astype(str).str.strip() + " "
-               + demo_q.fillna("").astype(str).str.strip()).map(_collapse).apply(_ensure_qmark)
-
-    nocot_demos = [{"question": q, "reasoning": "", "answer": str(a)}
-                   for q, a in zip(demo_bq, demo_a)]
+    # Keep demonstration identity fixed across conditions. Only the reasoning
+    # trace differs: CoT shows the worked solution; No-CoT shows its answer.
+    nocot_demo = {"question": SVAMP_COT_DEMO["question"],
+                  "reasoning": "", "answer": SVAMP_COT_DEMO["answer"]}
+    nocot_demos = [nocot_demo] * len(df)
 
     df["Answer"] = df["Answer"].astype(str)
     df = _add_prompt_columns(df, SVAMP_COT_DEMO, nocot_demos, templates or SVAMP_TEMPLATES)

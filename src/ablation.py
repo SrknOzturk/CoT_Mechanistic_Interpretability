@@ -366,6 +366,10 @@ def run_nocot_ablation_using_curated_heads(
         random_correct = None
         random_parseable = False
         random_heads_list = None
+        layer_matched_random_heads = None
+        layer_matched_random_text = None
+        layer_matched_random_extracted = None
+        layer_matched_random_correct = None
 
         if num_heads > 0:
             random_heads_list = sample_random_heads_same_count_for_example(
@@ -391,6 +395,16 @@ def run_nocot_ablation_using_curated_heads(
             random_correct = task.answers_equal(random_extracted, true_ans)
             random_parseable = random_extracted is not None
 
+            layer_matched_random_heads = sample_random_heads_matched_layers_for_example(
+                model, selected_heads_list, seed=random_seed + count + 100000,
+                component=component)
+            layer_matched_random_text = generate_with_optional_ablation(
+                model, nocot_prompt, ablated_heads=layer_matched_random_heads,
+                max_new_tokens=max_new_tokens, print_tokens=print_tokens, task=task,
+                decoding=decoding, component=component, mean_activations=mean_activations)
+            layer_matched_random_extracted = task.extract(layer_matched_random_text)
+            layer_matched_random_correct = task.answers_equal(layer_matched_random_extracted, true_ans)
+
         record = {
             "example_id": example_id,
             "Type": q_type,
@@ -415,6 +429,10 @@ def run_nocot_ablation_using_curated_heads(
             "random_extracted": random_extracted,
             "random_parseable": random_parseable,
             "random_correct": random_correct,
+            "layer_matched_random_heads": layer_matched_random_heads,
+            "layer_matched_random_text": layer_matched_random_text,
+            "layer_matched_random_extracted": layer_matched_random_extracted,
+            "layer_matched_random_correct": layer_matched_random_correct,
 
             "correct": ablation_correct if ablation_correct is not None else False
         }
@@ -467,9 +485,8 @@ def run_direct_equation_ablation_using_curated_heads(
 
     No question text and no reasoning cue, so a head that only matters for
     reading a word problem should be harmless here while one that computes the
-    arithmetic should not. Unlike No-CoT and CoT, the random control is
-    layer-matched: the heads selected on the CoT trace cluster in particular
-    layers, and a flat draw would confound "these heads" with "these layers".
+    arithmetic should not. It reports both a global random-head control and a
+    layer-matched random-head control.
 
     Rows whose dataset carries no Equation column are recorded as skipped, which
     is every task other than SVAMP.
@@ -521,6 +538,14 @@ def run_direct_equation_ablation_using_curated_heads(
         random_extracted = None
         random_correct = None
         random_heads_list = None
+        layer_matched_random_heads = None
+        layer_matched_random_text = None
+        layer_matched_random_extracted = None
+        layer_matched_random_correct = None
+        layer_matched_random_heads = None
+        layer_matched_random_text = None
+        layer_matched_random_extracted = None
+        layer_matched_random_correct = None
 
         if equation_prompt is None:
             skipped = True
@@ -567,11 +592,11 @@ def run_direct_equation_ablation_using_curated_heads(
                 ablation_correct = task.answers_equal(ablation_extracted, true_ans)
 
                 # ------------------------------
-                # Layer-matched random-head control
+                # Global random-head control
                 # ------------------------------
-                random_heads_list = sample_random_heads_matched_layers_for_example(
+                random_heads_list = sample_random_heads_same_count_for_example(
                     model,
-                    selected_heads_list,
+                    num_heads,
                     seed=random_seed + count,
                     component=component,
                 )
@@ -590,6 +615,17 @@ def run_direct_equation_ablation_using_curated_heads(
 
                 random_extracted = task.extract(random_text)
                 random_correct = task.answers_equal(random_extracted, true_ans)
+
+                layer_matched_random_heads = sample_random_heads_matched_layers_for_example(
+                    model, selected_heads_list, seed=random_seed + count + 100000,
+                    component=component)
+                layer_matched_random_text = generate_with_optional_ablation(
+                    model, equation_prompt, ablated_heads=layer_matched_random_heads,
+                    max_new_tokens=max_new_tokens, print_tokens=print_tokens, task=task,
+                    decoding=decoding, component=component, mean_activations=mean_activations)
+                layer_matched_random_extracted = task.extract(layer_matched_random_text)
+                layer_matched_random_correct = task.answers_equal(
+                    layer_matched_random_extracted, true_ans)
 
         record = {
             "example_id": example_id,
@@ -612,6 +648,10 @@ def run_direct_equation_ablation_using_curated_heads(
             "random_text": random_text,
             "random_extracted": random_extracted,
             "random_correct": random_correct,
+            "layer_matched_random_heads": layer_matched_random_heads,
+            "layer_matched_random_text": layer_matched_random_text,
+            "layer_matched_random_extracted": layer_matched_random_extracted,
+            "layer_matched_random_correct": layer_matched_random_correct,
 
             "correct": ablation_correct if ablation_correct is not None else False
         }
@@ -799,6 +839,20 @@ def run_cot_ablation_using_curated_heads(
             random_parseable = random_extracted is not None
             random_correct = task.answers_equal(random_extracted, true_ans)
 
+            layer_matched_random_heads = sample_random_heads_matched_layers_for_example(
+                model, selected_heads_list, seed=random_seed + count + 100000,
+                component=component)
+            layer_matched_random_text = generate_cot_with_optional_ablation(
+                model, cot_prompt, ablated_heads=layer_matched_random_heads,
+                max_cot_reasoning_tokens=max_cot_reasoning_tokens,
+                max_answer_tokens=max_answer_tokens, print_tokens=print_tokens,
+                task=task, decoding=decoding, component=component,
+                mean_activations=mean_activations)
+            layer_matched_random_extracted = (
+                task.extract(layer_matched_random_text)
+                if _answer_trigger_reached(task, layer_matched_random_text) else None)
+            layer_matched_random_correct = task.answers_equal(layer_matched_random_extracted, true_ans)
+
         record = {
             "example_id": example_id,
             "Type": q_type,
@@ -826,6 +880,10 @@ def run_cot_ablation_using_curated_heads(
             "random_extracted": random_extracted,
             "random_parseable": random_parseable,
             "random_correct": random_correct,
+            "layer_matched_random_heads": layer_matched_random_heads,
+            "layer_matched_random_text": layer_matched_random_text,
+            "layer_matched_random_extracted": layer_matched_random_extracted,
+            "layer_matched_random_correct": layer_matched_random_correct,
 
             "correct": ablation_correct if ablation_correct is not None else False
         }

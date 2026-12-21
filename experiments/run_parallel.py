@@ -159,6 +159,18 @@ def _worker_main(cfg):
                 # a dict of {"margin": path, "jsd": path}, unlike the plain
                 # string the legacy single-metric random controls take below
                 kwargs["reference_json_paths"] = cfg["reference_json_path"]
+                # Global deterministic seed stream follows the ordered normal
+                # patching token traces, shared by all worker shards.
+                with open(cfg["reference_json_path"]["jsd"], "r", encoding="utf-8") as f:
+                    normal_records = json.load(f)
+                offsets, next_seed = {}, 1
+                for record in normal_records:
+                    if record.get("skipped"):
+                        continue
+                    offsets[str(record["example_id"])] = next_seed
+                    n_tokens = len(record.get("patching_results", {}).get("token_level", []))
+                    next_seed += n_tokens
+                kwargs["random_seed_offsets"] = offsets
         else:
             kwargs["output_json_path"] = None
             key = "jsd_heads_per_pos" if name.endswith("jsd") else "margin_ratio_heads_per_pos"
@@ -280,7 +292,8 @@ def _shard(ids, n_shards):
     return [s for s in shards if s]
 
 
-def _merge(ckpt_dir, base, out_dir, metrics=None, keep_ids=None):
+def _merge(ckpt_dir, base, out_dir, metrics=None, keep_ids=None,
+           experiment_elapsed_seconds=None):
     """
     Reads every checkpoint line ever written for this experiment across all
     attempts and workers, keeps the last write per example_id (defensive; the
@@ -297,6 +310,9 @@ def _merge(ckpt_dir, base, out_dir, metrics=None, keep_ids=None):
     by_id = _read_checkpoints(pattern)
     if keep_ids is not None:
         by_id = {k: v for k, v in by_id.items() if k in keep_ids}
+    if experiment_elapsed_seconds is not None:
+        for rec in by_id.values():
+            rec["experiment_elapsed_seconds"] = round(float(experiment_elapsed_seconds), 3)
 
     if metrics:
         out = {m: [] for m in metrics}
@@ -507,12 +523,15 @@ def run_ablation_parallel(args, task, template, curated_heads_path, id_column, d
     with open(curated_heads_path, "rb") as source_file:
         selection_hash = hashlib.sha256(source_file.read()).hexdigest()[:12]
     mean_path = os.path.join(ckpt_dir, f"mean_nocot_{fingerprint}.pt")
+    mean_preparation_seconds = 0.0
     if not args.dry_run and not os.path.exists(mean_path):
         import torch
         from src.mean_ablation import compute_nocot_means
         loader = _resolve_loader(rp)
+        mean_t0 = time.perf_counter()
         mean_model = loader(args.model, device=args.device)
         means = compute_nocot_means(mean_model, mean_df, task, template, component=component)
+        mean_preparation_seconds = time.perf_counter() - mean_t0
         temporary_mean_path = mean_path + ".tmp"
         torch.save(means, temporary_mean_path)
         os.replace(temporary_mean_path, mean_path)
@@ -527,6 +546,7 @@ def run_ablation_parallel(args, task, template, curated_heads_path, id_column, d
 
     summary = []
     for condition in conditions:
+        condition_t0 = time.perf_counter()
         base = f"{stem}__{condition}__mean{fingerprint}__heads{selection_hash}__gen{args.ablation_max_new_tokens}"
         if args.fresh:
             removed = 0
@@ -545,6 +565,10 @@ def run_ablation_parallel(args, task, template, curated_heads_path, id_column, d
         pattern = os.path.join(ckpt_dir, f"{base}.attempt*.worker*.jsonl")
         by_id = _read_checkpoints(pattern)
         records = [by_id[eid] for eid in accepted_ids if eid in by_id]
+        elapsed = time.perf_counter() - condition_t0 + mean_preparation_seconds
+        elapsed = round(elapsed, 3)
+        for record in records:
+            record["experiment_elapsed_seconds"] = elapsed
 
         out_csv = os.path.join(out_dir, f"{stem}__ablation_{condition}.csv")
         result_df = pd.DataFrame(records)
@@ -558,8 +582,10 @@ def run_ablation_parallel(args, task, template, curated_heads_path, id_column, d
             "normal_acc": safe_accuracy(usable, "normal_correct"),
             "ablated_acc": safe_accuracy(usable, "ablation_correct"),
             "random_acc": safe_accuracy(usable, "random_correct"),
+            "layer_matched_random_acc": safe_accuracy(usable, "layer_matched_random_correct"),
             "n": len(usable),
             "skipped": n_skipped,
+            "experiment_elapsed_seconds": elapsed,
         }
         summary.append(row)
         print(f"      normal {row['normal_acc']:.2f}%   "
@@ -765,7 +791,7 @@ def run_experiment(name, args, primary_ids, reserve_ids, id_column, data_path,
           f"overlapping workers already counted once each)")
     print(f"[{name}] merging to exactly the {len(accepted)} accepted example(s)...")
     return _merge(ckpt_dir, base, args.out_dir, metrics=rp.MULTI_OUTPUT.get(name),
-                 keep_ids=set(accepted))
+                 keep_ids=set(accepted), experiment_elapsed_seconds=elapsed)
 
 
 def _ablation_outputs_for_experiment(name, result):
@@ -807,20 +833,30 @@ def _run_ablation_stage(args, task, template, experiment, result, id_column, dat
     base = rp.run_id(args.model, args.dataset, experiment, args.template,
                      args.component, args.global_top_k)
     summary = []
-    multi_output = experiment in rp.MULTI_OUTPUT
+    multi_output = experiment in rp.MULTI_OUTPUT or experiment == "position_sweep_best"
 
     # The fixed-vector CoT steering experiment runs after the normal dual-
     # metric patching/selection output is complete and before any mean ablation.
     # Steering is defined over attention heads, so MLP-output runs skip it.
-    if experiment == "normal" and args.component == "head":
-        jsd_path = os.path.join(args.out_dir, f"{base}__jsd.json")
-        margin_path = os.path.join(args.out_dir, f"{base}__margin.json")
+    if experiment in {"normal", "position_sweep_best"} and args.component == "head":
+        if experiment == "normal":
+            jsd_path = os.path.join(args.out_dir, f"{base}__jsd.json")
+            margin_path = os.path.join(args.out_dir, f"{base}__margin.json")
+            trace_jsd_path, trace_margin_path = jsd_path, margin_path
+        else:
+            jsd_path = os.path.join(args.out_dir, f"{base}__jsd.json")
+            margin_path = os.path.join(args.out_dir, f"{base}__margin.json")
+            normal_base = rp.run_id(args.model, args.dataset, "normal", args.template,
+                                    args.component, args.global_top_k)
+            trace_jsd_path = os.path.join(args.out_dir, f"{normal_base}__jsd.json")
+            trace_margin_path = os.path.join(args.out_dir, f"{normal_base}__margin.json")
         steering_out_dir = os.path.join(ablation_out_dir, "steering")
-        print("\n--- running fixed-vector CoT activation steering (alpha=0.5) ---")
+        print(f"\n--- steering heads selected by {experiment} (alpha=0.5) ---")
         from run_cot_activation_steering import run_steering
         run_steering(
             jsd_path, margin_path, args.model, args.dataset, args.template,
             args.device, steering_out_dir, data_path=data_path, fresh=args.fresh,
+            trace_jsd_path=trace_jsd_path, trace_margin_path=trace_margin_path,
         )
 
     for metric, records in outputs:
@@ -1024,10 +1060,30 @@ def main():
             completed_for_ablation.append((name, result))
 
     # Finish every requested patching/head-selection experiment first. Then
-    # run normal CoT steering once, followed by each matching mean-ablation
-    # stage in experiment order.
+    # evaluate the best single-position head sets from the normal sweep, then
+    # run normal CoT steering and all mean-ablation stages.
+    if args.ablation and any(name == "normal" for name, _ in completed_for_ablation):
+        normal_base = rp.run_id(args.model, args.dataset, "normal", args.template,
+                                args.component, args.global_top_k)
+        from run_best_position_selection import run_best_position_selection
+        position_result = run_best_position_selection(
+            _resolve_loader(rp)(args.model, device=args.device), args.dataset,
+            args.template, data_path,
+            os.path.join(args.out_dir, f"{normal_base}__jsd.json"),
+            os.path.join(args.out_dir, f"{normal_base}__margin.json"),
+            os.path.join(args.out_dir, "position_sweep_best"), args.max_steps,
+            fresh=args.fresh)
+        position_base = rp.run_id(args.model, args.dataset, "position_sweep_best",
+                                  args.template, args.component, args.global_top_k)
+        for metric, records in position_result.items():
+            path = os.path.join(args.out_dir, f"{position_base}__{metric}.json")
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(records, f, indent=2, ensure_ascii=False)
+        completed_for_ablation.append(("position_sweep_best", position_result))
+
     if completed_for_ablation:
-        ordered = sorted(completed_for_ablation, key=lambda item: item[0] != "normal")
+        priority = {"normal": 0, "random": 1, "position_sweep_best": 2}
+        ordered = sorted(completed_for_ablation, key=lambda item: priority.get(item[0], 3))
         for name, result in ordered:
             _run_ablation_stage(args, task, template, name, result, id_column, data_path)
 

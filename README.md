@@ -16,7 +16,7 @@ The main `normal` run scans generated CoT positions before the answer trigger; t
 
 Generation is limited to at most 256 new tokens per trajectory, including reasoning and answer tokens; the prompt is not part of this limit. Ablation baselines and interventions use the same limit. Runs that do not reach or finish an answer within the budget may be incomplete. Patching and ablation checkpoints are separated by generation budget.
 
-A **Random Activation Patching** control replaces CoT-derived source activations with Gaussian random vectors while matching the number of jointly patched heads to the corresponding Sequential Activation Patching run.
+A **Random Activation Patching** control uses a distinct random activation matrix for every reasoning-token position. For each position, every layer/head candidate is patched and scored separately. Candidates are ranked by the requested metric; selection skips repeated heads and continues until it matches the unique head count from the corresponding normal patching result. The selected head receives the random vector from the position where it achieved its best-ranked score. Seeds form one continuous stream across examples, starting at 1 and advancing by each example's token-level trace length from the normal result file. Therefore, the normal patching result is required before the random run.
 
 The two main metrics are **Jensen–Shannon divergence (JSD)** and **Margin Recovery Ratio (MRR)**. Lower JSD and higher MRR indicate stronger alignment with the clean CoT reference. In result filenames, the implementation uses `margin` for MRR.
 
@@ -142,7 +142,9 @@ bigbench_web_of_lies
 
 Repeat the command for each model–dataset combination. The available model keys are `qwen2.5-0.5b`, `olmo2-1b`, and `llama3.2-1b`.
 
-By default, `run_parallel.py` runs both the standard Sequential Activation Patching experiment (`normal`) and the Random Activation Patching control (`random`). After all requested patching and head-selection runs finish, it automatically runs fixed-vector CoT activation steering (alpha 0.5), then the mean-ablation stages in order. Steering uses the normal JSD/MRR head selections and runs only for attention-head experiments; MLP runs skip it. These post-patching stages can be disabled with `--no-ablation`. The random-activation run uses the matching standard-run outputs, so run the default workflow or complete the `normal` run before requesting `random` by itself.
+By default, `run_parallel.py` runs both the standard Sequential Activation Patching experiment (`normal`) and the Random Activation Patching control (`random`). After those finish, it scores the best single-position head sets from the normal heatmaps, then runs fixed-vector CoT activation steering (alpha 0.5) for normal and best-position JSD/MRR selections. Mean ablation follows for normal, random activation, and best-position selections. Steering runs only for attention-head experiments; MLP runs skip it. These post-patching stages can be disabled with `--no-ablation`. The random-activation run uses the matching standard-run outputs, so run the default workflow or complete the `normal` run before requesting `random` by itself.
+
+Each mean-ablation condition reports both a global-random-head control and a layer-matched random-head control, alongside the selected-head ablation. Both controls replace their sampled heads with the same dataset-level mean activations. Each patching result JSON record, mean-ablation CSV row, and steering result JSON record includes `experiment_elapsed_seconds`, the measured wall-clock duration for that experiment stage. Patching records share the duration of the complete patching run; each ablation condition and the steering run are timed separately.
 
 Useful options:
 

@@ -1286,6 +1286,7 @@ def sequential_random_patching_dual_metric(
     decoding=None,
     max_generation_steps=256,
     component="head",
+    random_seed_offsets=None,
 ):
     """
     Random-Gaussian control, scoring margin and JSD from one sweep.
@@ -1387,48 +1388,64 @@ def sequential_random_patching_dual_metric(
         clean_cot_t_true_prob = F.softmax(clean_reference_logits, dim=-1)[t_true].item()
         clean_no_cot_jsd = active_jsd(clean_reference_logits)(no_cot_logits).item()
 
-        # seeded per (seed, example) so the random control is reproducible
-        rand_gen = torch.Generator(device=device)
-        rand_gen.manual_seed((seed + zlib.crc32(str(example_id).encode())) % (2 ** 31 - 1))
         r_rand = {name: [] for name in METRICS}
         z_table = {}
+        seed_start = int((random_seed_offsets or {}).get(str(example_id), seed))
+        for token_offset in range(generation_steps):
+            token_seed = seed_start + token_offset
+            rand_gen = torch.Generator(device=device)
+            rand_gen.manual_seed(token_seed % (2 ** 31 - 1))
+            random_matrix = torch.randn(n_layers, n_heads, d_head,
+                                        generator=rand_gen, device=device)
+            for l in range(n_layers):
+                for h in range(n_heads):
+                    z_rand = random_matrix[l, h]
+                    z_table[(token_offset, l, h)] = z_rand
 
-        for l in range(n_layers):
-            for h in range(n_heads):
-                z_rand = torch.randn(d_head, generator=rand_gen, device=device)
-                z_table[(l, h)] = z_rand
+                    def rand_hook(value, hook, layer=l, head=h, vec=z_rand):
+                        v = value.clone()
+                        if component == "mlp":
+                            v[:, v.shape[1] - 1, :] = vec
+                        else:
+                            v[:, v.shape[1] - 1, head, :] = vec
+                        return v
 
-                def rand_hook(value, hook, layer=l, head=h, vec=z_rand):
-                    v = value.clone()
-                    if component == "mlp":
-                        v[:, v.shape[1] - 1, :] = vec
-                    else:
-                        v[:, v.shape[1] - 1, head, :] = vec
-                    return v
+                    with torch.no_grad():
+                        patched_logits_single = model.run_with_hooks(
+                            corrupted_tokens,
+                            fwd_hooks=[(f"blocks.{l}.{rand_site}", rand_hook)],
+                            return_type="logits"
+                        )[0, -1, :]
 
-                with torch.no_grad():
-                    patched_logits_single = model.run_with_hooks(
-                        corrupted_tokens,
-                        fwd_hooks=[(f"blocks.{l}.{rand_site}", rand_hook)],
-                        return_type="logits"
-                    )[0, -1, :]
-
-                margin_score = margin_recovery_ratio(
-                    clean_reference_logits, no_cot_logits, patched_logits_single).item()
-                jsd_score = active_jsd(clean_reference_logits)(patched_logits_single).item()
-                r_rand["margin"].append({"layer": l, "head": h, "score": margin_score})
-                r_rand["jsd"].append({"layer": l, "head": h, "score": jsd_score})
+                    margin_score = margin_recovery_ratio(
+                        clean_reference_logits, no_cot_logits, patched_logits_single).item()
+                    jsd_score = active_jsd(clean_reference_logits)(patched_logits_single).item()
+                    common = {"step": token_offset, "seed": token_seed,
+                              "layer": l, "head": h}
+                    r_rand["margin"].append({**common, "score": margin_score})
+                    r_rand["jsd"].append({**common, "score": jsd_score})
 
         for name, cfg in METRICS.items():
             r_rand[name].sort(key=lambda x: x["score"], reverse=cfg["reverse"])
             n_heads_to_patch = reference_heads_maps.get(name, {}).get(
                 str(example_id), heads_per_pos)
-            h_topn = r_rand[name][:n_heads_to_patch]
+            # Rank all token-position/head candidates. A head is selected once;
+            # if it appears again, continue down the ranking until K unique heads.
+            h_topn, seen_heads = [], set()
+            for candidate in r_rand[name]:
+                key = (candidate["layer"], candidate["head"])
+                if key in seen_heads:
+                    continue
+                seen_heads.add(key)
+                h_topn.append(candidate)
+                if len(h_topn) >= n_heads_to_patch:
+                    break
 
             layer_to_specs = defaultdict(list)
             for info in h_topn:
                 l, h = info["layer"], info["head"]
-                layer_to_specs[l].append({"head": h, "vec": z_table[(l, h)]})
+                layer_to_specs[l].append({"head": h,
+                                          "vec": z_table[(x["step"], l, h)]})
 
             hooks = _joint_patch_hooks(layer_to_specs, component)
 
@@ -1446,7 +1463,8 @@ def sequential_random_patching_dual_metric(
                 final_score = active_jsd(clean_reference_logits)(patched_logits_topn).item()
 
             selected_heads_info = [
-                {"layer": x["layer"], "head": x["head"], "pos_label": "RANDOM",
+                {"layer": x["layer"], "head": x["head"], "step": x["step"],
+                 "seed": x["seed"], "pos_label": "RANDOM",
                  "patch_score": float(x["score"])} for x in h_topn
             ]
 
