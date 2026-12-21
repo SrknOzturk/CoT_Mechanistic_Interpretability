@@ -35,7 +35,7 @@ TASK_KEY = "bigbench_web_of_lies"
 N_EXAMPLES = 64
 SEED = 42
 CTX = 2048
-TRACE_MAX_NEW_TOKENS = 1024
+TRACE_MAX_NEW_TOKENS = 256
 
 
 def json_default(value):

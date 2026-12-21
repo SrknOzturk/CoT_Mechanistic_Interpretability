@@ -15,6 +15,7 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, REPO_ROOT)
 
 from src.tasks import TASKS
+from src.cot_positions import POSITION_POLICY
 
 
 def run(args):
@@ -31,6 +32,16 @@ def prepare(args):
     stem = f"{args.model}__{args.dataset}__{args.template}__normal"
     normal = [os.path.join(args.results_dir, f"{stem}__{m}.json")
               for m in ("margin", "jsd")]
+    for path in normal:
+        if os.path.exists(path):
+            with open(path, encoding="utf-8") as stream:
+                existing = json.load(stream)
+            if any(not row.get("skipped") and row.get("generation_limit") != args.max_steps
+                   for row in existing):
+                raise SystemExit(
+                    f"Existing results use a different or unknown generation limit: {path}. "
+                    "Use a separate results directory, or reselect legacy heads for ablation."
+                )
     def completed(path):
         if not os.path.exists(path):
             return 0
@@ -68,6 +79,12 @@ def complete(args):
     missing = [x for x in normal_paths.values() if not os.path.exists(x)]
     if missing:
         raise SystemExit("Run the prepare stage first; missing: " + ", ".join(missing))
+    for path in normal_paths.values():
+        with open(path, encoding="utf-8") as stream:
+            records = json.load(stream)
+        if not records or any(row.get("position_policy") != POSITION_POLICY
+                              or row.get("select_only") for row in records):
+            raise SystemExit(f"Outdated or incomplete k-sweep results: {path}. Run prepare first.")
 
     run(["experiments/run_random_for_k.py", *common(args),
          "--margin-k", str(args.margin_k), "--jsd-k", str(args.jsd_k),
@@ -107,7 +124,7 @@ def main():
     ap.add_argument("--margin-k", type=int)
     ap.add_argument("--jsd-k", type=int)
     ap.add_argument("--ctx", type=int, default=2048)
-    ap.add_argument("--max-steps", type=int, default=1024)
+    ap.add_argument("--max-steps", type=int, default=256)
     ap.add_argument("--target-n", type=int, default=None,
                     help="examples to keep (default: task target, otherwise min(64, pool size))")
     ap.add_argument("--seed", type=int, default=42)
@@ -119,6 +136,8 @@ def main():
         help="also run Direct-Equation ablation for SVAMP",
     )
     args = ap.parse_args()
+    if not 1 <= args.max_steps <= 256:
+        ap.error("--max-steps must be between 1 and 256 new tokens")
     if args.target_n is None:
         data_path = os.path.join(
             REPO_ROOT, "data", "processed", TASKS[args.dataset].dataset_file

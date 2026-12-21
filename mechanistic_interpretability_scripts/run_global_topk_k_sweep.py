@@ -118,7 +118,7 @@ def run_dataset(task_key, short_name, model):
             _, clean_logits, trace = generate_full_answer_and_get_logits(
                 model,
                 cot_prompt,
-                max_new_tokens=1024,
+                max_new_tokens=256,
                 task=task,
                 return_generation_trace=True,
             )

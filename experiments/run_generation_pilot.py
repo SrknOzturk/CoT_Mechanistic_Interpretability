@@ -44,6 +44,8 @@ def repetition_fraction(ids, n=4):
 
 
 def generate(model, prompt, task, decoding, max_new_tokens, ctx):
+    if not 1 <= max_new_tokens <= 256:
+        raise ValueError("Generation limit must be between 1 and 256 new tokens")
     device = next(model.parameters()).device
     model.reset_hooks()
     prompt_tokens = model.to_tokens(prompt, prepend_bos=True).to(device)
@@ -143,11 +145,13 @@ def main():
     ap.add_argument("--dataset", default="prontoqa", choices=sorted(TASKS))
     ap.add_argument("--template", default=DEFAULT_TEMPLATE, choices=sorted(TEMPLATES))
     ap.add_argument("--n", type=int, default=10)
-    ap.add_argument("--max-new-tokens", type=int, default=128)
+    ap.add_argument("--max-new-tokens", type=int, default=256)
     ap.add_argument("--ctx", type=int, default=1024)
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--results-dir", default=os.path.join(REPO_ROOT, "results", "analysis"))
     args = ap.parse_args()
+    if not 1 <= args.max_new_tokens <= 256:
+        ap.error("--max-new-tokens must be between 1 and 256")
 
     task = get_task(args.dataset)
     template = get_template(args.template)

@@ -84,8 +84,8 @@ def main():
     ap.add_argument("--equation-ablation", action="store_true",
                     help="also run the Direct-Equation ablation condition (SVAMP only: it "
                          "needs the Equation column)")
-    ap.add_argument("--ablation-max-new-tokens", type=int, default=2048,
-                    help="token budget per generated trajectory (default: 2048)")
+    ap.add_argument("--ablation-max-new-tokens", type=int, default=256,
+                    help="token budget per generated trajectory (default: 256; maximum: 256)")
     ap.add_argument("--repetition-penalty", type=float, default=1.0,
                     help="divide already-generated tokens' logits by this (1.0 = off)")
     ap.add_argument("--no-repeat-ngram-size", type=int, default=0,
@@ -96,6 +96,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="print the sharding plan and exit without loading a model or spawning workers")
     args = ap.parse_args()
+    if not 1 <= args.ablation_max_new_tokens <= 256:
+        ap.error("--ablation-max-new-tokens must be between 1 and 256")
     if args.global_top_k is not None and args.global_top_k < 1:
         ap.error("--global-top-k must be positive")
 
@@ -147,7 +149,7 @@ def main():
         sdf = pd.DataFrame(summary)
         summary_stem = args.output_stem or (os.path.splitext(
             os.path.basename(args.results_file))[0] if args.results_file else base)
-        summary_path = os.path.join(out_dir, f"{summary_stem}__ablation_summary.csv")
+        summary_path = os.path.join(out_dir, f"{summary_stem}__mean_nocot_tok1__ablation_summary.csv")
         sdf.to_csv(summary_path, index=False)
         print(f"\nSummary written to {summary_path}")
         print(sdf.to_string(index=False))

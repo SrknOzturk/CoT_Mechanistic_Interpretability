@@ -6,6 +6,7 @@ from collections import defaultdict
 import torch
 from transformer_lens.cache.key_value_cache import TransformerLensKeyValueCache
 from src.utils import logits_from_final_residual
+from src.generation_limits import validate_generation_limit
 
 
 def load_cot_traces(path, example_ids):
@@ -79,6 +80,7 @@ def steering_hooks(directions, alpha, *, replace=False):
 @torch.inference_mode()
 def generate(model, task, prompts, directions, alpha, limit, context_window=2048, *,
              answer_only=False, replace=False, free_response=False):
+    validate_generation_limit(limit)
     device = next(model.parameters()).device
     sequences = [model.to_tokens(prompt, prepend_bos=True)[0].to(device) for prompt in prompts]
     width = max(sequence.numel() for sequence in sequences)

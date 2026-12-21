@@ -26,6 +26,7 @@ import nltk
 # answer parsing/comparison is task-specific and lives in src.tasks;
 # re-exported here so existing `from src.utils import ...` callers keep working
 from src.tasks import AnswerTriggerNotFound, extract_last_number, get_task, numeric_equal
+from src.generation_limits import MAX_NEW_TOKENS, validate_generation_limit
 from src.models import MODELS
 # prompt construction is template logic, not model logic; re-exported here
 # so existing `from src.utils import make_*_prompt_from_row` keeps working
@@ -320,12 +321,13 @@ def _strip_bos(model, text: str) -> str:
 # ===========================================================================
 # Old Standard Generation Blocks (Required by Patching)
 # ===========================================================================
-def generate_till_answer(model, prompt: str, max_new_tokens: int = 1024, task=None,
+def generate_till_answer(model, prompt: str, max_new_tokens: int = 256, task=None,
                          decoding=None):
     """
     Generates text until the model produces a specific answer trigger and continues
     capturing the numerical result while handling multi-token digits.
     """
+    validate_generation_limit(max_new_tokens)
     task = task or get_task()
     device = next(model.parameters()).device
     model.reset_hooks()
@@ -348,7 +350,7 @@ def generate_till_answer(model, prompt: str, max_new_tokens: int = 1024, task=No
 
         answer_without_number = _strip_bos(model, model.to_string(output_tokens)[0])
 
-        while True:
+        while output_tokens.shape[1] - tokens.shape[1] < MAX_NEW_TOKENS:
             logits = model(output_tokens[:, -2048:])
             next_token = logits[0, -1, :].argmax(dim=-1, keepdim=True)
             token_str = model.to_string(next_token)[0]
@@ -361,7 +363,7 @@ def generate_till_answer(model, prompt: str, max_new_tokens: int = 1024, task=No
     return final_text, answer_without_number
 
 
-def generate_full_answer_and_get_logits(model, prompt: str, max_new_tokens: int = 1024, task=None,
+def generate_full_answer_and_get_logits(model, prompt: str, max_new_tokens: int = 256, task=None,
                                         decoding=None, return_generation_steps=False,
                                         return_generation_trace=False):
     """
@@ -369,6 +371,7 @@ def generate_full_answer_and_get_logits(model, prompt: str, max_new_tokens: int 
     token immediately following 'The answer is '. When requested, also returns
     the number of tokens generated through the answer trigger.
     """
+    validate_generation_limit(max_new_tokens)
     task = task or get_task()
     device = next(model.parameters()).device
     model.reset_hooks()
@@ -403,12 +406,13 @@ def generate_full_answer_and_get_logits(model, prompt: str, max_new_tokens: int 
                     generated_ids.append(int(ws_token.item()))
                     logits = model(output_tokens[:, -2048:])
                 answer_token_logits = logits[0, -1, :].clone()
-                next_token = logits[0, -1, :].argmax(dim=-1, keepdim=True)
-                output_tokens = torch.cat([output_tokens, next_token.unsqueeze(0)], dim=1)
+                if output_tokens.shape[1] - tokens.shape[1] < MAX_NEW_TOKENS:
+                    next_token = logits[0, -1, :].argmax(dim=-1, keepdim=True)
+                    output_tokens = torch.cat([output_tokens, next_token.unsqueeze(0)], dim=1)
                 break
 
 
-        while True:
+        while output_tokens.shape[1] - tokens.shape[1] < MAX_NEW_TOKENS:
             logits = model(output_tokens[:, -2048:])
             next_token = logits[0, -1, :].argmax(dim=-1, keepdim=True)
             token_str = model.to_string(next_token)[0]
@@ -661,48 +665,6 @@ def group_heads_by_layer(heads):
         layer_dict[int(layer)].append(int(head))
 
     return layer_dict
-
-
-def make_zero_ablation_hooks(heads, component="head"):
-    """
-    Verilen [(layer, head), ...] listesindeki attention head'lerin
-    hook_z aktivasyonlarını sıfırlar.
-
-    Ablate edilen şey:
-        blocks.{layer}.attn.hook_z içindeki ilgili head output'u.
-
-    z shape:
-        [batch, position, n_heads, d_head]
-
-    Yapılan işlem:
-        z[:, :, head, :] = 0.0
-    """
-    if not heads:
-        return []
-
-    if component == "mlp":
-        # an MLP unit is a whole layer's output: silence it at every position
-        def zero_mlp(value, hook):
-            value[:] = 0.0
-            return value
-
-        layers = sorted({int(layer) for layer, _ in heads})
-        return [(f"blocks.{layer}.hook_mlp_out", zero_mlp) for layer in layers]
-
-    layer_dict = group_heads_by_layer(heads)
-    hooks = []
-
-    for layer, head_list in layer_dict.items():
-        hook_name = f"blocks.{layer}.attn.hook_z"
-
-        def hook_fn(z, hook, head_list=head_list):
-            for h in head_list:
-                z[:, :, h, :] = 0.0
-            return z
-
-        hooks.append((hook_name, hook_fn))
-
-    return hooks
 
 
 def sample_random_heads_matched_layers_for_example(model, selected_heads_list, seed=42,

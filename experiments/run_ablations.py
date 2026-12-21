@@ -1,7 +1,7 @@
 """
 experiments/run_ablations.py
 
-Zero-ablation verification experiments.
+Mean-ablation verification experiments.
 
 For each source of curated heads (a patching results file), ablates those heads
 and measures accuracy under two prompt conditions:
@@ -74,6 +74,7 @@ def run_ablation_conditions(model, sampled_df, task, template, curated_heads, ou
     selected heads isn't a null result, it's a different experiment (nothing
     to ablate), and mixing it in dilutes the accuracy figures.
     """
+    stem = f"{stem}__mean_nocot_tok1"
     accepted_ids = {str(h["example_id"]) for h in curated_heads}
     id_col = task.id_column
     df = sampled_df[sampled_df[id_col].astype(str).isin(accepted_ids)].reset_index(drop=True)
@@ -82,10 +83,13 @@ def run_ablation_conditions(model, sampled_df, task, template, curated_heads, ou
               f"in the candidate pool; check --dataset/--target-n match the patching run")
     print(f"  {len(df)} examples with curated heads (of {len(sampled_df)} in the candidate pool)")
 
+    from src.mean_ablation import compute_nocot_means
+    mean_activations = compute_nocot_means(model, df, task, template)
+
     summary = []
     for name, runner in CONDITIONS:
         result_df = runner(df, model, curated_heads, max_examples=max_examples,
-                           task=task, template=template)
+                           task=task, template=template, mean_activations=mean_activations)
         out_csv = os.path.join(out_dir, f"{stem}__ablation_{name}.csv")
         result_df.to_csv(out_csv, index=False)
 
@@ -158,7 +162,7 @@ def main():
     if summary:
         sdf = pd.DataFrame(summary)
         summary_path = os.path.join(
-            out_dir, f"{args.model}__{args.dataset}__{args.template}__ablation_summary.csv")
+            out_dir, f"{args.model}__{args.dataset}__{args.template}__mean_nocot_tok1__ablation_summary.csv")
         sdf.to_csv(summary_path, index=False)
         print(f"\nSummary written to {summary_path}")
         print(sdf.to_string(index=False))

@@ -8,9 +8,13 @@ The method has three main stages:
 
 1. **Sequential single-head localization.** For each generated CoT token position, patch each attention head's clean-run activation (`hook_z`) individually into the matched No-CoT execution at the final-answer position. Evaluate each intervention against the clean CoT reference.
 2. **POS-guided selection and joint patching.** Group token-level results by part-of-speech (POS) category. For each metric, select high-scoring heads within each category, deduplicate repeated layer–head pairs while retaining the strongest individual score and its associated source activation, and jointly patch the resulting set.
-3. **Zero ablation.** Zero the selected heads throughout generation under CoT and No-CoT prompts. Compare the resulting accuracy with the unablated baseline and an equally sized random-head control.
+3. **Mean ablation.** Replace selected heads throughout generation with their dataset-level mean No-CoT activations. Compare accuracy with the unablated baseline and an equally sized random-head control, using the same replacement rule for random heads.
+
+The mean for each layer and head is computed over all questions in the evaluated selection, using the activation at the first token generated after each No-CoT prompt. The same mean vector is applied at every processed token position; each question contributes equally.
 
 The main `normal` run scans generated CoT positions before the answer trigger; the final prompt token and the trigger itself are excluded. For each selected head, the joint patch uses its best-scoring source token within the selected POS category.
+
+Generation is limited to at most 256 new tokens per trajectory, including reasoning and answer tokens; the prompt is not part of this limit. Ablation baselines and interventions use the same limit. Runs that do not reach or finish an answer within the budget may be incomplete. Patching and ablation checkpoints are separated by generation budget.
 
 A **Random Activation Patching** control replaces CoT-derived source activations with Gaussian random vectors while matching the number of jointly patched heads to the corresponding Sequential Activation Patching run.
 
@@ -57,7 +61,7 @@ The default prompt template is `step_by_step`, which uses a one-shot demonstrati
 │   ├── templates.py            # Matched CoT and No-CoT prompt templates
 │   ├── patching.py             # Activation-patching hooks
 │   ├── patching_pipelines.py   # Token-wise scoring and joint patching
-│   ├── ablation.py             # Zero-ablation implementation
+│   ├── ablation.py             # Mean-ablation implementation
 │   ├── metrics.py              # JSD and MRR calculations
 │   ├── analysis.py             # Statistical analysis
 │   └── visualization.py        # Heatmap plotting
@@ -138,7 +142,7 @@ bigbench_web_of_lies
 
 Repeat the command for each model–dataset combination. The available model keys are `qwen2.5-0.5b`, `olmo2-1b`, and `llama3.2-1b`.
 
-By default, `run_parallel.py` runs both the standard Sequential Activation Patching experiment (`normal`) and the Random Activation Patching control (`random`). It then runs zero-ablation for the selected heads unless `--no-ablation` is specified. The random-activation run uses the matching standard-run outputs, so run the default workflow or complete the `normal` run before requesting `random` by itself.
+By default, `run_parallel.py` runs both the standard Sequential Activation Patching experiment (`normal`) and the Random Activation Patching control (`random`). After all requested patching and head-selection runs finish, it automatically runs fixed-vector CoT activation steering (alpha 0.5), then the mean-ablation stages in order. Steering uses the normal JSD/MRR head selections and runs only for attention-head experiments; MLP runs skip it. These post-patching stages can be disabled with `--no-ablation`. The random-activation run uses the matching standard-run outputs, so run the default workflow or complete the `normal` run before requesting `random` by itself.
 
 Useful options:
 
@@ -148,7 +152,7 @@ Useful options:
 | `--n N` | Restrict the candidate pool to its first `N` rows before selecting the target and reserve examples. |
 | `--heads-per-pos 3` | Number of candidates retained per POS category; the main paper uses `k = 3`. |
 | `--global-top-k K` | Optionally cap the final joint intervention to the best `K` distinct selected units. |
-| `--no-ablation` | Run patching without the automatic CoT/No-CoT zero-ablation stage. |
+| `--no-ablation` | Run patching without the automatic CoT/No-CoT mean-ablation stage. |
 | `--workers N` | Number of worker processes. Start with `1` if GPU memory is limited. |
 | `--gpu-total-gb GB` | Supply total GPU memory when automatic worker sizing cannot detect it. |
 | `--max-steps N` | Maximum CoT token positions scanned per example. |
@@ -175,6 +179,52 @@ results/
 The `margin` suffix corresponds to MRR in the paper. Ablation CSVs and checkpoints are stored under `results/ablation/` and `results/checkpoints/`, respectively.
 
 ## Additional paper experiments
+
+### CoT activation steering toward No-CoT
+
+`experiments/run_cot_activation_steering.py` evaluates CoT generation only. It runs automatically inside `run_parallel.py` after the normal patching/head-selection stage and before mean ablation; it can also be run directly for reselected legacy outputs.
+For each question and each JSD/MRR-selected head, it adds
+`0.5 * (z_nocot_first_generated - z_cot_selected_source)` at each generation
+step. The first intervention is at the last prompt position, which predicts
+the first generated token. The script regenerates and checks the clean CoT
+trace against saved token IDs; incompatible or over-budget traces are not
+silently reused. An unsteered CoT baseline and the two steered conditions are
+recorded separately. It accepts both normal outputs and the reselected JSONs:
+
+```bash
+python experiments/run_cot_activation_steering.py \
+  --jsd results/reselected/qwen_svamp/reselected_jsd.json \
+  --margin results/reselected/qwen_svamp/reselected_margin.json \
+  --model qwen2.5-0.5b --dataset svamp --output-dir results/steering
+```
+
+### Reuse legacy token-level heatmaps for ablation
+
+For older normal results containing per-token `hm_matrix` values, reselect heads
+without rerunning the full sweep. Supply the matching JSD and margin JSON files:
+
+```bash
+python experiments/reselect_legacy_heads.py \
+  --jsd path/to/old_normal_jsd.json \
+  --margin path/to/old_normal_margin.json \
+  --output-dir results/reselected/qwen_svamp --heads-per-pos 3
+```
+
+This writes `reselected_jsd.json` and `reselected_margin.json`. Each contains
+filtered token scores and new head selections, but no recomputed joint-patching
+metrics. Source files are unchanged. Run ablation for each metric separately:
+
+```bash
+python experiments/run_ablation_parallel.py --model qwen2.5-0.5b --dataset svamp \
+  --metric jsd --results-file results/reselected/qwen_svamp/reselected_jsd.json \
+  --output-stem reselected_qwen_svamp_jsd --workers 1
+python experiments/run_ablation_parallel.py --model qwen2.5-0.5b --dataset svamp \
+  --metric margin --results-file results/reselected/qwen_svamp/reselected_margin.json \
+  --output-stem reselected_qwen_svamp_margin --workers 1
+```
+
+Use a separate output directory and output stems for each model and dataset.
+Old results are not automatically treated as new-policy k-sweep results.
 
 The following commands correspond to experiments beyond the default sequential/random activation-patching workflow. Each command uses the repository's current script and argument names.
 

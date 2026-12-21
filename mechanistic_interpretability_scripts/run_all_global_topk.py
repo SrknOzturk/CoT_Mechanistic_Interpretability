@@ -123,7 +123,7 @@ def run_dataset(model_key, task_key, dataset_key, output_dir, metric, model):
         nocot_prompt = row[template.nocot_col] + template.corrupt_suffix
         try:
             _, clean_logits, trace = generate_full_answer_and_get_logits(
-                model, cot_prompt, max_new_tokens=1024, task=task,
+                model, cot_prompt, max_new_tokens=256, task=task,
                 return_generation_trace=True,
             )
         except AnswerTriggerNotFound as exc:

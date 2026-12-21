@@ -334,6 +334,7 @@ def _ablation_worker_main(cfg):
     _sys.path.insert(0, cfg["experiments_dir"])
 
     import pandas as _pd
+    import torch as _torch
     import run_patchings as _rp
     from src.ablation import (
         load_heads_from_experiment as _load_heads,
@@ -373,6 +374,7 @@ def _ablation_worker_main(cfg):
         runner(shard_df, model, curated_heads, task=task, template=template,
               checkpoint_path=cfg["checkpoint_path"],
               component=cfg["component"],
+              mean_activations=_torch.load(cfg["mean_path"], map_location="cpu", weights_only=True),
               decoding=_DecodingConfig(
                   repetition_penalty=cfg["repetition_penalty"],
                   no_repeat_ngram_size=cfg["no_repeat_ngram_size"],
@@ -393,7 +395,7 @@ def _ablation_worker_main(cfg):
 
 
 def _run_ablation_workers_until_processed(label, args, ids, id_column, data_path,
-                                          curated_heads_path, condition, ckpt_dir, base):
+                                          curated_heads_path, condition, ckpt_dir, base, mean_path):
     """
     Ablation's counterpart to _run_workers_until_processed: same shard / spawn
     / OOM-retry-with-fewer-workers shape, targeting _ablation_worker_main
@@ -428,6 +430,7 @@ def _run_ablation_workers_until_processed(label, args, ids, id_column, data_path
                 template=args.template, id_column=id_column, condition=condition,
                 checkpoint_path=ckpt_path, shard_ids=shard_ids,
                 data_path=data_path, curated_heads_path=curated_heads_path,
+                mean_path=mean_path,
                 component=getattr(args, "component", "head"),
                 ablation_max_new_tokens=args.ablation_max_new_tokens,
                 repetition_penalty=args.repetition_penalty,
@@ -473,6 +476,7 @@ def run_ablation_parallel(args, task, template, curated_heads_path, id_column, d
     """
     from src.ablation import load_heads_from_experiment
     from src.utils import safe_accuracy
+    stem = f"{stem}__mean_nocot_tok1"
 
     curated_heads = load_heads_from_experiment(curated_heads_path)
     if not curated_heads:
@@ -483,13 +487,47 @@ def run_ablation_parallel(args, task, template, curated_heads_path, id_column, d
     ckpt_dir = os.path.join(out_dir, "checkpoints")
     os.makedirs(ckpt_dir, exist_ok=True)
 
+    # Every worker must use the same whole-dataset means, not its own shard.
+    from src.templates import make_nocot_prompt_from_row
+    from src.mean_ablation import MEAN_METHOD
+    import hashlib
+    frame = pd.read_json(data_path)
+    frame[id_column] = frame[id_column].astype(str)
+    if frame[id_column].duplicated().any():
+        raise ValueError("Dataset has duplicate example IDs")
+    frame = frame.set_index(id_column, drop=False)
+    if len(set(accepted_ids)) != len(accepted_ids) or any(i not in frame.index for i in accepted_ids):
+        raise ValueError("Ablation IDs are duplicated or missing from the dataset")
+    mean_df = frame.loc[accepted_ids].reset_index(drop=True)
+    prompts = [make_nocot_prompt_from_row(row, template=template, task=task)
+               for _, row in mean_df.iterrows()]
+    component = getattr(args, "component", "head")
+    payload = json.dumps([MEAN_METHOD, args.model, args.dataset, args.template, component, prompts], ensure_ascii=False)
+    fingerprint = hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]
+    with open(curated_heads_path, "rb") as source_file:
+        selection_hash = hashlib.sha256(source_file.read()).hexdigest()[:12]
+    mean_path = os.path.join(ckpt_dir, f"mean_nocot_{fingerprint}.pt")
+    if not args.dry_run and not os.path.exists(mean_path):
+        import torch
+        from src.mean_ablation import compute_nocot_means
+        loader = _resolve_loader(rp)
+        mean_model = loader(args.model, device=args.device)
+        means = compute_nocot_means(mean_model, mean_df, task, template, component=component)
+        temporary_mean_path = mean_path + ".tmp"
+        torch.save(means, temporary_mean_path)
+        os.replace(temporary_mean_path, mean_path)
+        del mean_model, means
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        print(f"Computed No-CoT means over {len(mean_df)} questions: {mean_path}")
+
     conditions = ["NoCoT", "CoT"]
     if getattr(args, "equation_ablation", False):
         conditions.append("DirectEquation")
 
     summary = []
     for condition in conditions:
-        base = f"{stem}__{condition}"
+        base = f"{stem}__{condition}__mean{fingerprint}__heads{selection_hash}__gen{args.ablation_max_new_tokens}"
         if args.fresh:
             removed = 0
             for p in glob.glob(os.path.join(ckpt_dir, f"{base}.attempt*.worker*.jsonl")):
@@ -500,7 +538,7 @@ def run_ablation_parallel(args, task, template, curated_heads_path, id_column, d
 
         _run_ablation_workers_until_processed(
             f"ablation-{stem}-{condition}", args, accepted_ids, id_column, data_path,
-            curated_heads_path, condition, ckpt_dir, base)
+            curated_heads_path, condition, ckpt_dir, base, mean_path)
         if args.dry_run:
             continue
 
@@ -648,7 +686,7 @@ def run_experiment(name, args, primary_ids, reserve_ids, id_column, data_path,
     target_n = len(primary_ids)
     base = rp.run_id(args.model, args.dataset, name, args.template,
                      args.component, args.global_top_k)
-    ckpt_dir = os.path.join(args.out_dir, "checkpoints")
+    ckpt_dir = os.path.join(args.out_dir, "checkpoints", f"gen{args.max_steps}")
     os.makedirs(ckpt_dir, exist_ok=True)
     pattern = os.path.join(ckpt_dir, f"{base}.attempt*.worker*.jsonl")
 
@@ -770,6 +808,21 @@ def _run_ablation_stage(args, task, template, experiment, result, id_column, dat
                      args.component, args.global_top_k)
     summary = []
     multi_output = experiment in rp.MULTI_OUTPUT
+
+    # The fixed-vector CoT steering experiment runs after the normal dual-
+    # metric patching/selection output is complete and before any mean ablation.
+    # Steering is defined over attention heads, so MLP-output runs skip it.
+    if experiment == "normal" and args.component == "head":
+        jsd_path = os.path.join(args.out_dir, f"{base}__jsd.json")
+        margin_path = os.path.join(args.out_dir, f"{base}__margin.json")
+        steering_out_dir = os.path.join(ablation_out_dir, "steering")
+        print("\n--- running fixed-vector CoT activation steering (alpha=0.5) ---")
+        from run_cot_activation_steering import run_steering
+        run_steering(
+            jsd_path, margin_path, args.model, args.dataset, args.template,
+            args.device, steering_out_dir, data_path=data_path, fresh=args.fresh,
+        )
+
     for metric, records in outputs:
         curated_heads_path = os.path.join(
             args.out_dir, f"{base}__{metric}.json" if multi_output else f"{base}.json")
@@ -784,7 +837,7 @@ def _run_ablation_stage(args, task, template, experiment, result, id_column, dat
 
     if summary:
         sdf = pd.DataFrame(summary)
-        summary_path = os.path.join(ablation_out_dir, f"{base}__ablation_summary.csv")
+        summary_path = os.path.join(ablation_out_dir, f"{base}__mean_nocot_tok1__ablation_summary.csv")
         sdf.to_csv(summary_path, index=False)
         print(f"\n[ablation] summary written to {summary_path}")
         print(sdf.to_string(index=False))
@@ -824,10 +877,10 @@ def main():
                     help="what to patch and ablate: attention-head outputs (default) or "
                          "whole MLP layer outputs; mlp results are written under their "
                          "own names and never touch the head results")
-    ap.add_argument("--max-steps", type=int, default=1024,
+    ap.add_argument("--max-steps", type=int, default=256,
                     help="patching: cap on reasoning steps swept per example (default: 1024)")
-    ap.add_argument("--ablation-max-new-tokens", type=int, default=2048,
-                    help="ablation: token budget per generated trajectory (default: 2048)")
+    ap.add_argument("--ablation-max-new-tokens", type=int, default=256,
+                    help="ablation: token budget per generated trajectory (default: 256; maximum: 256)")
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-dir", default=rp.RESULTS_DIR)
 
@@ -860,6 +913,8 @@ def main():
     ap.add_argument("--dry-run", action="store_true",
                     help="print the sharding plan and exit without loading a model or spawning workers")
     args = ap.parse_args()
+    if not 1 <= args.ablation_max_new_tokens <= 256 or not 1 <= args.max_steps <= 256:
+        ap.error("Generation limits must be between 1 and 256 new tokens")
     if args.global_top_k is not None and args.global_top_k < 1:
         ap.error("--global-top-k must be positive")
     if args.global_top_k is not None and any(
@@ -930,6 +985,7 @@ def main():
               + "; reserve "
               + ", ".join(f"{key}={value}" for key, value in sorted(reserve_counts.items())))
 
+    completed_for_ablation = []
     for name in args.experiments:
         if name in rp.RANDOM_REFERENCE_MULTI:
             refs, missing_refs = {}, []
@@ -965,8 +1021,15 @@ def main():
                                 ref_path=ref_path, stratum_by_id=stratum_by_id)
 
         if args.ablation and result:
-            _run_ablation_stage(
-                args, task, template, name, result, id_column, data_path)
+            completed_for_ablation.append((name, result))
+
+    # Finish every requested patching/head-selection experiment first. Then
+    # run normal CoT steering once, followed by each matching mean-ablation
+    # stage in experiment order.
+    if completed_for_ablation:
+        ordered = sorted(completed_for_ablation, key=lambda item: item[0] != "normal")
+        for name, result in ordered:
+            _run_ablation_stage(args, task, template, name, result, id_column, data_path)
 
     print("\nAll requested experiments completed.")
 

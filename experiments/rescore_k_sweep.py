@@ -26,6 +26,7 @@ from src.metrics import make_jsd_metric, margin_recovery_ratio
 from src.models import MODELS
 from src.tasks import TASKS, AnswerTriggerNotFound
 from src.templates import DEFAULT_TEMPLATE, TEMPLATES, get_template
+from src.cot_positions import POSITION_POLICY
 from src.utils import (
     DecodingConfig,
     generate_full_answer_and_get_logits,
@@ -109,7 +110,7 @@ def _reconstruct_vectors(model, prompt, task, needed, ctx, expected_tokens, deco
     for step in range(max_step + 1):
         tokens = model.to_tokens(current)[:, -ctx:].to(next(model.parameters()).device)
         last_id = int(tokens[0, -1].item())
-        if step < len(expected_tokens) and last_id != int(expected_tokens[step]):
+        if step in expected_tokens and last_id != int(expected_tokens[step]):
             raise RuntimeError(
                 f"clean trace changed at step {step}: saved token {expected_tokens[step]}, "
                 f"regenerated {last_id}"
@@ -157,6 +158,14 @@ def main():
         metric: _load_records(os.path.join(args.results_dir, f"{stem}__{metric}.json"))
         for metric in METRICS
     }
+    for metric, records in source.items():
+        if any(not row.get("skipped") and row.get("position_policy") != POSITION_POLICY
+               for row in records.values()):
+            raise SystemExit(
+                f"{metric}: source results use an older position policy. "
+                "Use experiments/reselect_legacy_heads.py before ablation; "
+                "do not reuse legacy results for this k-sweep."
+            )
     ids = [i for i in source["margin"] if i in source["jsd"]]
     data_path = os.path.join(REPO_ROOT, "data", "processed", f"{args.dataset}_candidates.json")
     import pandas as pd
@@ -167,7 +176,8 @@ def main():
     out_dir = os.path.join(args.results_dir, "k_sweep")
     os.makedirs(out_dir, exist_ok=True)
     checkpoint = os.path.join(out_dir, f"{stem}__k_sweep.jsonl")
-    done = _read_jsonl(checkpoint)
+    done = {key: row for key, row in _read_jsonl(checkpoint).items()
+            if row.get("position_policy") == POSITION_POLICY}
     # Results are often copied between machines without their JSONL files.
     # Treat completed compact outputs as checkpoints too.
     for metric in METRICS:
@@ -176,7 +186,8 @@ def main():
             if not os.path.exists(existing_path):
                 continue
             for row in _load_records(existing_path).values():
-                done[(str(row["example_id"]), metric, k)] = row
+                if row.get("position_policy") == POSITION_POLICY:
+                    done[(str(row["example_id"]), metric, k)] = row
     model = None if args.select_only else load_model(args.model, args.device)
 
     for example_id in tqdm(ids, desc="k sweep"):
@@ -196,6 +207,7 @@ def main():
                 if key not in done:
                     _append(checkpoint, {
                         "example_id": example_id, "metric": metric, "k": k,
+                        "position_policy": POSITION_POLICY,
                         "select_only": True, "num_heads_patched": len(selected),
                         "selected_heads": selected,
                     })
@@ -223,7 +235,8 @@ def main():
         except AnswerTriggerNotFound as exc:
             for metric, k in pending:
                 _append(checkpoint, {"example_id": example_id, "metric": metric,
-                                     "k": k, "skipped": True, "skip_reason": str(exc)})
+                                     "k": k, "position_policy": POSITION_POLICY,
+                                     "skipped": True, "skip_reason": str(exc)})
             continue
         t_true = int(clean_logits.argmax().item())
         device = next(model.parameters()).device
@@ -241,7 +254,7 @@ def main():
             for item in selected:
                 needed[item["step"]].append((metric, k, item["layer"], item["head"]))
         token_rows = source["margin"][example_id]["patching_results"]["token_level"]
-        expected = [x["token_id"] for x in token_rows]
+        expected = {int(x["step"]): x["token_id"] for x in token_rows}
         vectors = _reconstruct_vectors(model, cot_prompt, task, needed, args.ctx, expected,
                                        decoding=decoding)
 
@@ -271,6 +284,7 @@ def main():
                 score = float(make_jsd_metric(no_cot_logits)(clean_logits)(patched).item())
             result = {
                 "example_id": example_id, "metric": metric, "k": k,
+                "position_policy": POSITION_POLICY,
                 "skipped": False, "t_true_token_id": t_true,
                 "num_heads_patched": len(selected), "selected_heads": selected,
                 "metrics": {
@@ -286,7 +300,8 @@ def main():
             }
             _append(checkpoint, result)
 
-    final = _read_jsonl(checkpoint)
+    final = {key: row for key, row in _read_jsonl(checkpoint).items()
+             if row.get("position_policy") == POSITION_POLICY}
     for metric in METRICS:
         for k in ks:
             rows_out = [r for (eid, m, kk), r in final.items()

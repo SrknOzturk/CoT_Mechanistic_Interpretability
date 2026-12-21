@@ -10,9 +10,10 @@ import torch
 REPO = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(REPO))
 from src.tasks import get_task
-from src.templates import get_template, make_nocot_prompt_from_row
+from src.templates import get_template
 from src.utils import load_model
-from experiments.activation_helpers import capture_vectors, generate
+from src.mean_ablation import compute_nocot_means
+from experiments.activation_helpers import generate
 
 
 def main():
@@ -33,6 +34,8 @@ def main():
     if len(limits) != 1:
         raise ValueError("Reference must use one token limit")
     limit = limits.pop()
+    if limit != 256:
+        raise ValueError("Reference baseline must use 256 new tokens; regenerate it before comparison")
     selected_by_metric = {"JSD": {}, "MRR": {}}
     payload = json.loads(args.heads.read_text(encoding="utf-8"))
     for row in payload["questions"]:
@@ -50,7 +53,7 @@ def main():
     frame = frame.set_index(task.id_column, verify_integrity=True)
     args.output.mkdir(parents=True, exist_ok=True)
     prefix = "" if args.task == "svamp" else f"{args.task}_"
-    stem = f"{prefix}{args.method}_mean_head_ablation_nocot{len(clean)}_{limit}"
+    stem = f"{prefix}{args.method}_mean_head_ablation_nocot_tok1_{len(clean)}_{limit}"
     checkpoint = args.output / f"{stem}.jsonl"
     done = {}
     if checkpoint.exists():
@@ -60,16 +63,12 @@ def main():
     ids = list(clean)
     if any((metric, qid) not in done for metric in selected_by_metric for qid in ids):
         model = load_model("qwen2.5-0.5b", device=args.device)
-        nocot_prompts = [make_nocot_prompt_from_row(frame.loc[qid], template, task) for qid in ids]
         union = sorted({(head["layer"], head["head"])
                         for mapping in selected_by_metric.values()
                         for heads in mapping.values() for head in heads})
-        head_records = [{"layer": layer, "head": head} for layer, head in union]
-        samples = capture_vectors(model, nocot_prompts, [head_records] * len(ids),
-                                  first_token_position=True)
-        means = {head: torch.stack([sample[head] for sample in samples]).mean(dim=0)
-                 for head in union}
-        print(f"Computed {len(means)} head means from {len(samples)} No-CoT prompts each", flush=True)
+        matrix = compute_nocot_means(model, frame.loc[ids], task, template)
+        means = {head: matrix[head[0], head[1]] for head in union}
+        print(f"Computed {len(means)} head means from {len(ids)} No-CoT first tokens", flush=True)
     for metric in ("JSD", "MRR"):
         pending = [qid for qid in ids if (metric, qid) not in done]
         for start in range(0, len(pending), args.batch_size):
@@ -82,7 +81,7 @@ def main():
                 for qid, output, chosen in zip(batch, outputs, replacements):
                     gold = clean[qid]["gold_answer"]
                     row = {"metric": metric, "example_id": qid, "n_heads": len(chosen),
-                           "mean_vector_counts": {f"{layer}:{head}": len(samples)
+                           "mean_vector_counts": {f"{layer}:{head}": len(ids)
                                                   for layer, head in chosen}, **output,
                            "correct": task.answers_equal(output["prediction"], gold),
                            "clean_correct": clean[qid]["correct"],

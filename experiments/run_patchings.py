@@ -56,7 +56,7 @@ def multi_head_patching_with_margin_difference(
     id_column="ID", 
     ctx=1024,
     margin_ratio_heads_per_pos=3,
-    max_generation_steps=500,
+    max_generation_steps=256,
     output_json_path="multi_head_patching_with_margin_results.json",
     seed=42,
     task=None,
@@ -249,7 +249,7 @@ def multi_head_patching_with_jsd_metric(
     id_column="ID",
     ctx=1024,
     jsd_heads_per_pos=3,
-    max_generation_steps=500,
+    max_generation_steps=256,
     output_json_path="multi_head_patching_with_jsd_results.json",
     seed=42,
     task=None,
@@ -451,7 +451,7 @@ def multi_head_cross_patching_with_margin_metric(
     id_column="ID", 
     ctx=1024,
     margin_ratio_heads_per_pos=3,
-    max_generation_steps=500,
+    max_generation_steps=256,
     output_json_path="multi_head_cross_patching_with_margin_results.json",
     seed=42,
     task=None,
@@ -657,7 +657,7 @@ def multi_head_cross_patching_with_jsd_metric(
     id_column="ID",
     ctx=1024,
     jsd_heads_per_pos=3,
-    max_generation_steps=500,
+    max_generation_steps=256,
     output_json_path="multi_head_cross_patching_with_jsd_results.json",
     seed=42,
     task=None,
@@ -872,7 +872,7 @@ def sequential_random_patching_margin(
     template=None,
     checkpoint_path=None,
     decoding=None,
-    max_generation_steps=1024,
+    max_generation_steps=256,
 ):
     """
     Algorithm 4: Random Activation Patching (Margin Recovery Metric)
@@ -1058,7 +1058,7 @@ def sequential_random_patching_jsd(
     template=None,
     checkpoint_path=None,
     decoding=None,
-    max_generation_steps=1024,
+    max_generation_steps=256,
 ):
     """
     Algorithm 4: Random Activation Patching (JSD Metric)
@@ -1284,7 +1284,7 @@ def sequential_random_patching_dual_metric(
     template=None,
     checkpoint_path=None,
     decoding=None,
-    max_generation_steps=1024,
+    max_generation_steps=256,
     component="head",
 ):
     """
@@ -1535,7 +1535,7 @@ def multi_head_patching_dual_metric(
     id_column="ID",
     ctx=2048,
     heads_per_pos=3,
-    max_generation_steps=1024,
+    max_generation_steps=256,
     output_json_path=None,
     output_paths=None,
     seed=42,
@@ -1755,6 +1755,7 @@ def multi_head_patching_dual_metric(
             exports[name].append({
                 "example_id": example_id,
                 "position_policy": POSITION_POLICY,
+                "generation_limit": max_generation_steps,
                 "skipped": False,
                 "skip_reason": None,
                 "t_true_token_id": t_true,
@@ -1785,6 +1786,7 @@ def multi_head_patching_dual_metric(
         _append_checkpoint(checkpoint_path, {
             "example_id": example_id,
             "position_policy": POSITION_POLICY,
+            "generation_limit": max_generation_steps,
             **{name: exports[name][-1] for name in METRICS},
         })
         tqdm.write(f"-> {example_id} | steps {step} | "
@@ -1888,10 +1890,12 @@ def main():
     ap.add_argument("--global-top-k", type=int, default=None,
                     help="patch only the best K distinct units among the per-POS selections")
     ap.add_argument("--component", choices=COMPONENTS, default="head")
-    ap.add_argument("--max-steps", type=int, default=1024)
+    ap.add_argument("--max-steps", type=int, default=256)
     ap.add_argument("--seed", type=int, default=42)
     ap.add_argument("--out-dir", default=RESULTS_DIR)
     args = ap.parse_args()
+    if not 1 <= args.max_steps <= 256:
+        ap.error("--max-steps must be between 1 and 256 new tokens")
     if args.global_top_k is not None and args.global_top_k < 1:
         ap.error("--global-top-k must be positive")
     if args.component != "head" and any(

@@ -1,9 +1,9 @@
-"""Run fixed 32-question SVAMP/Qwen cross-patching and zero-ablation.
+"""Run fixed 32-question SVAMP/Qwen cross-patching and mean ablation.
 
 For every target B, a different question A supplies CoT activations.  They are
 patched into B's No-CoT run and evaluated against B's own clean CoT reference.
 The experiment uses k=3 per POS category and scores MRR and JSD from a shared
-head sweep.  It then zero-ablates each metric's cross-selected heads under CoT
+head sweep.  It then mean-ablates each metric's cross-selected heads under CoT
 and No-CoT prompting, including unablated and equal-count random-head controls.
 
 Examples:
@@ -60,6 +60,7 @@ def run_ablation_stage(
         run_cot_ablation_using_curated_heads,
         run_nocot_ablation_using_curated_heads,
     )
+    from src.mean_ablation import compute_nocot_means
 
     source_by_target = {str(p["target_id"]): str(p["source_id"]) for p in pairs}
     conditions = {
@@ -100,6 +101,8 @@ def run_ablation_stage(
             print(f"  no usable {metric} head selections; skipping ablation")
             continue
 
+        mean_activations = compute_nocot_means(model, ablation_df, task, template)
+
         for condition, runner in conditions.items():
             checkpoint = out_dir / f"{stem}__{metric}__ablation_{condition}.checkpoint.jsonl"
             common = dict(
@@ -110,6 +113,7 @@ def run_ablation_stage(
                 task=task,
                 template=template,
                 checkpoint_path=str(checkpoint),
+                mean_activations=mean_activations,
             )
             if condition == "CoT":
                 result = runner(
@@ -160,7 +164,7 @@ def main():
     parser.add_argument("--device", default="cuda")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--ctx", type=int, default=2048)
-    parser.add_argument("--max-steps", type=int, default=1024)
+    parser.add_argument("--max-steps", type=int, default=256)
     parser.add_argument("--out-dir", default=str(REPO_ROOT / "results" / "cross"))
     parser.add_argument(
         "--plan-only",
@@ -168,6 +172,8 @@ def main():
         help="write and validate the 32 donor-target pairs without loading the model",
     )
     args = parser.parse_args()
+    if not 1 <= args.max_steps <= 256:
+        parser.error("--max-steps must be between 1 and 256 new tokens")
 
     data_path = REPO_ROOT / "data" / "processed" / "svamp_candidates.json"
     df = pd.read_json(data_path)
@@ -184,7 +190,7 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    stem = f"{MODEL}__{DATASET}__{TEMPLATE}__cross__k{K}__n{TARGET_N}"
+    stem = f"{MODEL}__{DATASET}__{TEMPLATE}__cross__k{K}__n{TARGET_N}__mean_nocot_tok1__gen{args.max_steps}"
     pair_path = out_dir / f"{stem}__pairs.json"
     with open(pair_path, "w", encoding="utf-8") as handle:
         json.dump(pairs, handle, indent=2, ensure_ascii=False)

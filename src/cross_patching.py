@@ -199,7 +199,7 @@ def run_cross_patching_dual_metric(
     checkpoint_path=None,
     heads_per_pos=3,
     ctx=2048,
-    max_generation_steps=1024,
+    max_generation_steps=256,
     decoding=None,
 ):
     """Run MRR and JSD cross patching from one shared head sweep per token."""

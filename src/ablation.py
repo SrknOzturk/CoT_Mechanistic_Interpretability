@@ -1,15 +1,14 @@
 """
 src/ablation.py
 
-Zero-ablation verification experiments.
+Mean-ablation verification experiments.
 
 Two prompt conditions are ablated: No-CoT and CoT. Each is scored three ways --
-unablated, with the selected heads zeroed, and with a random head set of the
-same size zeroed (the control).
+unablated, with the selected heads replaced by their means, and with a random head set of the
+same size replaced by their means (the control).
 
-Generation runs with the ablation hooks attached for the whole trajectory rather
-than re-applied per token, so the heads stay silent across the entire reasoning
-chain instead of only at the answer position.
+Generation runs with the replacement hooks attached for the whole trajectory,
+so selected units use their means across the reasoning and answer positions.
 """
 
 import json
@@ -25,6 +24,7 @@ from tqdm.auto import tqdm
 from transformer_lens import HookedTransformer
 
 from src.tasks import get_task
+from src.generation_limits import validate_generation_limit
 from src.templates import get_template
 from src.utils import (
     _append_token,
@@ -39,17 +39,17 @@ from src.utils import (
     make_cot_prompt_from_row,
     make_direct_equation_prompt_from_row,
     make_nocot_prompt_from_row,
-    make_zero_ablation_hooks,
     sample_random_heads_matched_layers_for_example,
     sample_random_heads_same_count_for_example,
 )
+from src.mean_ablation import MEAN_METHOD, mean_ablation_hooks
 
 
 # ============================================================
 # Checkpointing (per-example JSONL, mirrors run_patchings.py's)
 # ============================================================
 
-def _load_ablation_checkpoint(path):
+def _load_ablation_checkpoint(path, generation_limit):
     """Reads a JSONL checkpoint into {example_id: row_dict}."""
     done = {}
     if path and os.path.exists(path):
@@ -60,6 +60,8 @@ def _load_ablation_checkpoint(path):
                     continue
                 try:
                     rec = json.loads(line)
+                    if rec.get("generation_limit") != generation_limit or rec.get("ablation_method") != MEAN_METHOD:
+                        raise ValueError("Ablation checkpoint uses a different method or generation limit; choose a new checkpoint")
                     done[str(rec["example_id"])] = rec
                 except (json.JSONDecodeError, KeyError):
                     pass
@@ -94,16 +96,17 @@ def _generate_with_ablation(
     model,
     prompt,
     ablated_heads=None,
-    max_new_tokens=1024,
+    max_new_tokens=256,
     context_window=2048,
     prepend_bos=True,
     print_tokens=False,
     task=None,
     decoding=None,
     component="head",
+    mean_activations=None,
 ):
     """
-    Greedy generation with the given heads zeroed for the whole trajectory.
+    Greedy generation with the selected heads replaced for the whole trajectory.
 
     Runs in two phases:
       1. generate until the task's answer trigger appears
@@ -120,13 +123,14 @@ def _generate_with_ablation(
     Returns the generated text only, never the prompt, so no BOS handling is
     needed downstream.
     """
+    validate_generation_limit(max_new_tokens)
     task = task or get_task()
     device = next(model.parameters()).device
     model.reset_hooks()
 
     input_tokens = model.to_tokens(prompt, prepend_bos=prepend_bos).to(device)
     output_tokens = input_tokens.clone()
-    hooks = make_zero_ablation_hooks(ablated_heads, component) if ablated_heads else []
+    hooks = mean_ablation_hooks(ablated_heads, mean_activations, component) if ablated_heads else []
 
     def _loop():
         nonlocal output_tokens
@@ -205,20 +209,21 @@ def _generate_with_ablation(
 
 
 def generate_with_optional_ablation(
-    model, prompt, ablated_heads=None, max_new_tokens=1024, print_tokens=False, task=None,
-    decoding=None, component="head",
+    model, prompt, ablated_heads=None, max_new_tokens=256, print_tokens=False, task=None,
+    decoding=None, component="head", mean_activations=None,
 ):
     """No-CoT condition: the prompt already ends at the answer trigger."""
     return _generate_with_ablation(
         model, prompt, ablated_heads=ablated_heads, max_new_tokens=max_new_tokens,
         print_tokens=print_tokens, task=task, decoding=decoding, component=component,
+        mean_activations=mean_activations,
     )
 
 
 def generate_cot_with_optional_ablation(
-    model, prompt, ablated_heads=None, max_cot_reasoning_tokens=1024,
+    model, prompt, ablated_heads=None, max_cot_reasoning_tokens=256,
     max_answer_tokens=None, print_tokens=False, task=None, decoding=None,
-    component="head",
+    component="head", mean_activations=None,
 ):
     """
     CoT condition: the model reasons first, then answers. max_answer_tokens is
@@ -228,6 +233,7 @@ def generate_cot_with_optional_ablation(
     return _generate_with_ablation(
         model, prompt, ablated_heads=ablated_heads, max_new_tokens=max_cot_reasoning_tokens,
         print_tokens=print_tokens, task=task, decoding=decoding, component=component,
+        mean_activations=mean_activations,
     )
 
 
@@ -241,7 +247,7 @@ def run_nocot_ablation_using_curated_heads(
     curated_normal_results,
     selected_heads_key="selected_heads",
     max_examples=None,
-    max_new_tokens=2048,
+    max_new_tokens=256,
     random_seed=42,
     print_tokens=False,
     verbose=False,
@@ -250,6 +256,7 @@ def run_nocot_ablation_using_curated_heads(
     checkpoint_path=None,
     decoding=None,
     component="head",
+    mean_activations=None,
 ):
     """
     Her sampled_df örneği için:
@@ -273,7 +280,8 @@ def run_nocot_ablation_using_curated_heads(
     )
 
     results = []
-    done = _load_ablation_checkpoint(checkpoint_path)
+    validate_generation_limit(max_new_tokens)
+    done = _load_ablation_checkpoint(checkpoint_path, max_new_tokens)
 
     total = len(sampled_df) if max_examples is None else min(len(sampled_df), max_examples)
     pbar = tqdm(total=total, desc="Running No-CoT Ablation")
@@ -312,6 +320,7 @@ def run_nocot_ablation_using_curated_heads(
             task=task,
             decoding=decoding,
             component=component,
+            mean_activations=mean_activations,
         )
 
         normal_extracted = task.extract(normal_text)
@@ -342,6 +351,7 @@ def run_nocot_ablation_using_curated_heads(
                 task=task,
                 decoding=decoding,
                 component=component,
+                mean_activations=mean_activations,
             )
 
             ablation_extracted = task.extract(ablation_text)
@@ -374,6 +384,7 @@ def run_nocot_ablation_using_curated_heads(
                 task=task,
                 decoding=decoding,
                 component=component,
+                mean_activations=mean_activations,
             )
 
             random_extracted = task.extract(random_text)
@@ -407,6 +418,8 @@ def run_nocot_ablation_using_curated_heads(
 
             "correct": ablation_correct if ablation_correct is not None else False
         }
+        record["ablation_method"] = MEAN_METHOD
+        record["generation_limit"] = max_new_tokens
         results.append(record)
         _append_ablation_checkpoint(checkpoint_path, record)
 
@@ -436,7 +449,7 @@ def run_direct_equation_ablation_using_curated_heads(
     curated_normal_results,
     selected_heads_key="selected_heads",
     max_examples=None,
-    max_new_tokens=2048,
+    max_new_tokens=256,
     random_seed=42,
     print_tokens=False,
     verbose=False,
@@ -445,6 +458,7 @@ def run_direct_equation_ablation_using_curated_heads(
     checkpoint_path=None,
     decoding=None,
     component="head",
+    mean_activations=None,
 ):
     """
     Direct-Equation condition: the prompt is the arithmetic alone, e.g.
@@ -469,7 +483,8 @@ def run_direct_equation_ablation_using_curated_heads(
     )
 
     results = []
-    done = _load_ablation_checkpoint(checkpoint_path)
+    validate_generation_limit(max_new_tokens)
+    done = _load_ablation_checkpoint(checkpoint_path, max_new_tokens)
 
     total = len(sampled_df) if max_examples is None else min(len(sampled_df), max_examples)
     pbar = tqdm(total=total, desc="Running Direct-Equation Ablation")
@@ -522,6 +537,7 @@ def run_direct_equation_ablation_using_curated_heads(
                 task=task,
                 decoding=decoding,
                 component=component,
+                mean_activations=mean_activations,
             )
 
             normal_extracted = task.extract(normal_text)
@@ -544,6 +560,7 @@ def run_direct_equation_ablation_using_curated_heads(
                     task=task,
                     decoding=decoding,
                     component=component,
+                    mean_activations=mean_activations,
                 )
 
                 ablation_extracted = task.extract(ablation_text)
@@ -568,6 +585,7 @@ def run_direct_equation_ablation_using_curated_heads(
                     task=task,
                     decoding=decoding,
                     component=component,
+                    mean_activations=mean_activations,
                 )
 
                 random_extracted = task.extract(random_text)
@@ -597,6 +615,8 @@ def run_direct_equation_ablation_using_curated_heads(
 
             "correct": ablation_correct if ablation_correct is not None else False
         }
+        record["ablation_method"] = MEAN_METHOD
+        record["generation_limit"] = max_new_tokens
         results.append(record)
         _append_ablation_checkpoint(checkpoint_path, record)
 
@@ -626,7 +646,7 @@ def run_cot_ablation_using_curated_heads(
     curated_normal_results,
     selected_heads_key="selected_heads",
     max_examples=None,
-    max_cot_reasoning_tokens=2048,
+    max_cot_reasoning_tokens=256,
     max_answer_tokens=None,
     random_seed=42,
     print_tokens=False,
@@ -636,6 +656,7 @@ def run_cot_ablation_using_curated_heads(
     checkpoint_path=None,
     decoding=None,
     component="head",
+    mean_activations=None,
 ):
     """
     Her sampled_df örneği için:
@@ -659,7 +680,8 @@ def run_cot_ablation_using_curated_heads(
     )
 
     results = []
-    done = _load_ablation_checkpoint(checkpoint_path)
+    validate_generation_limit(max_cot_reasoning_tokens)
+    done = _load_ablation_checkpoint(checkpoint_path, max_cot_reasoning_tokens)
 
     total = len(sampled_df) if max_examples is None else min(len(sampled_df), max_examples)
     pbar = tqdm(total=total, desc="Running CoT Ablation")
@@ -699,6 +721,7 @@ def run_cot_ablation_using_curated_heads(
             task=task,
             decoding=decoding,
             component=component,
+            mean_activations=mean_activations,
         )
 
         # If the unablated run never reached the trigger there is no baseline to
@@ -730,6 +753,7 @@ def run_cot_ablation_using_curated_heads(
                 task=task,
                 decoding=decoding,
                 component=component,
+                mean_activations=mean_activations,
             )
 
             ablation_answer_anchor_reached = _answer_trigger_reached(task, ablation_text)
@@ -767,6 +791,7 @@ def run_cot_ablation_using_curated_heads(
                 task=task,
                 decoding=decoding,
                 component=component,
+                mean_activations=mean_activations,
             )
 
             random_answer_anchor_reached = _answer_trigger_reached(task, random_text)
@@ -804,6 +829,8 @@ def run_cot_ablation_using_curated_heads(
 
             "correct": ablation_correct if ablation_correct is not None else False
         }
+        record["ablation_method"] = MEAN_METHOD
+        record["generation_limit"] = max_cot_reasoning_tokens
         results.append(record)
         _append_ablation_checkpoint(checkpoint_path, record)
 
