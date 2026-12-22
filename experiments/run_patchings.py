@@ -1445,7 +1445,7 @@ def sequential_random_patching_dual_metric(
             for info in h_topn:
                 l, h = info["layer"], info["head"]
                 layer_to_specs[l].append({"head": h,
-                                          "vec": z_table[(x["step"], l, h)]})
+                                          "vec": z_table[(info["step"], l, h)]})
 
             hooks = _joint_patch_hooks(layer_to_specs, component)
 
