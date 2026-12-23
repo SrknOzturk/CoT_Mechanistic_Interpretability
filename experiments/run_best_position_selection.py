@@ -95,7 +95,7 @@ def run_best_position_selection(model, dataset, template_name, data_path,
                 for item in selected:
                     grouped[item["layer"]].append(item)
                 for layer, items in grouped.items():
-                    def hook(z, _hook, items=items):
+                    def hook(z, hook, items=items):
                         z = z.clone()
                         for item in items:
                             z[:, -1, item["head"], :] = item["vec"].to(z.device, z.dtype)

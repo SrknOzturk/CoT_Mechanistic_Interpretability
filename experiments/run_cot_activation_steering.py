@@ -29,6 +29,7 @@ CTX = 2048
 
 
 def load_records(path):
+    path = Path(path)
     rows = json.loads(path.read_text(encoding="utf-8"))
     if not isinstance(rows, list):
         raise ValueError(f"{path}: expected a JSON array")
@@ -149,7 +150,8 @@ def run_steering(jsd_path, margin_path, model_name, dataset_name, template_name,
         else:
             prefix = model.to_tokens(cot_prompt, prepend_bos=True)
             trace = [int(prefix[0, -1])] + list(generated_ids)
-            for metric, rec in traces.items():
+            for metric, trace_records in traces.items():
+                rec = trace_records[qid]
                 for token in rec["patching_results"]["token_level"]:
                     step = int(token["step"])
                     if step >= len(trace) or int(token["token_id"]) != trace[step]:
